@@ -82,7 +82,11 @@ def test_nonfinite_loss_does_not_commit_optimizer_update():
     torch.testing.assert_close(model.weight, before)
 
 
-def test_optimizer_clipper_combines_only_its_pending_sparse_gradients():
+@pytest.mark.parametrize(
+    ("max_norm", "expected_dense", "expected_sparse"),
+    [(1.0, 0.6, 0.8), (0.0, 0.0, 0.0)],
+)
+def test_optimizer_clipper_combines_only_its_pending_sparse_gradients(max_norm, expected_dense, expected_sparse):
     class SparseTable(torch.nn.Module):
         uses_host_offload = True
         layer_id = 0
@@ -107,18 +111,20 @@ def test_optimizer_clipper_combines_only_its_pending_sparse_gradients():
     other_table = SparseTable(12.0)
     config = OptimConfig(
         optimizer=HostSparseOptimizersContainer.Config(optimizers=[AdamW.Config(pattern=".*", lr=0.1, fused=False)]),
-        max_norm=1.0,
+        max_norm=max_norm,
     )
     optim = config.build(
         model_parts=[model], parallelism_context=_parallelism_context(), training_steps=10, pp_has_last_stage=True
     )
     model.weight.grad = torch.tensor([[3.0]])
 
-    norm = optim.gradient_clipper.clip_grad_norm_(optim.parameters, 1.0, parallelism_context=optim.parallelism_context)
+    norm = optim.gradient_clipper.clip_grad_norm_(
+        optim.parameters, optim.config.max_norm, parallelism_context=optim.parallelism_context
+    )
 
     torch.testing.assert_close(norm, torch.tensor(5.0))
-    torch.testing.assert_close(model.weight.grad, torch.tensor([[0.6]]), rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(model.table.gradient.values(), torch.tensor([[0.8]]), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(model.weight.grad, torch.tensor([[expected_dense]]), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(model.table.gradient.values(), torch.tensor([[expected_sparse]]), rtol=1e-5, atol=1e-6)
     assert model.table.reductions == 1
     assert other_table.reductions == 0
     torch.testing.assert_close(other_table.gradient.values(), torch.tensor([[12.0]]))
